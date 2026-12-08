@@ -1,0 +1,2532 @@
+# MCLab, asama 4b: Minecraft Bedrock gercek ekranini uygulamanin icinde acmayi dener.
+# Tum proje bu tek dosyanin icinde. GitHub bunu derleyip APK uretir.
+name: build-mclab
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Write project files
+        run: |
+          mkdir -p mclab/app/src/main/java/com/mclab/launcher
+
+          cat > mclab/settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "MCLab"
+          include ':app'
+          EOF
+
+          cat > mclab/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF
+
+          cat > mclab/gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.nonTransitiveRClass=true
+          EOF
+
+          cat > mclab/app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.mclab.launcher'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'com.mclab.launcher'
+                  minSdk 28
+                  targetSdk 34
+                  versionCode 1
+                  versionName '0.1'
+              }
+
+              buildTypes {
+                  debug {
+                      // Debug derlemede CheckJNI açık olur: JNI_OnLoad içinde bekleyen herhangi bir Java
+                      // istisnası süreci öldürür. Kapatınca hata Java istisnası olarak günlüğe düşer.
+                      debuggable false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              options.encoding = 'UTF-8'
+          }
+          EOF
+
+          cat > mclab/app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.VIBRATE" />
+
+              <queries>
+                  <package android:name="com.mojang.minecraftpe" />
+              </queries>
+
+              <application
+                  android:label="MCLab"
+                  android:allowBackup="false"
+                  android:largeHeap="true">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <!-- Oyunun kendi ekranı. Bu sınıf bu APK'da yok; çalışırken oyunun dex'inden gelir. -->
+                  <activity
+                      android:name="com.mojang.minecraftpe.MainActivity"
+                      android:exported="false"
+                      android:screenOrientation="sensorLandscape"
+                      android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|density|layoutDirection|locale|fontScale"
+                      android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+                      <meta-data
+                          android:name="android.app.lib_name"
+                          android:value="minecraftpe" />
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > mclab/app/src/main/java/com/mclab/launcher/MainActivity.java <<'EOF'
+          package com.mclab.launcher;
+
+          import android.app.Activity;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.ActivityInfo;
+          import android.content.pm.ApplicationInfo;
+          import android.content.pm.PackageInfo;
+          import android.content.pm.PackageManager;
+          import android.graphics.Typeface;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.RandomAccessFile;
+          import java.lang.reflect.Field;
+          import java.lang.reflect.Method;
+          import java.nio.ByteBuffer;
+          import java.nio.ByteOrder;
+          import java.nio.charset.StandardCharsets;
+          import java.security.MessageDigest;
+          import java.util.ArrayList;
+          import java.util.Enumeration;
+          import java.util.HashMap;
+          import java.util.HashSet;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.Set;
+          import java.util.zip.Adler32;
+          import java.util.zip.ZipEntry;
+          import java.util.zip.ZipFile;
+
+          /**
+           * Aşama 3: oyunun GERÇEK ekranını (com.mojang.minecraftpe.MainActivity) bu uygulamanın
+           * içinde açmayı dener. Kütüphaneleri elle yüklemeyiz, oyunun kendi Java kodu yükler.
+           * Her adım dosyaya yazılır, çökerse tekrar açınca görünür.
+           */
+          public class MainActivity extends Activity {
+
+              private static final String MC = "com.mojang.minecraftpe";
+              private static final String GAME_ACTIVITY = "com.mojang.minecraftpe.MainActivity";
+
+              private static final String[] LIBS = {
+                      "libc++_shared.so",
+                      "libfmod.so",
+                      "libconscrypt_jni.so",
+                      "libHttpClient.Android.so",
+                      "libMediaDecoders_Android.so",
+                      "libPlayFabMultiplayer.so",
+                      "libmaesdk.so",
+                      "libminecraftpe.so"
+              };
+
+              private final StringBuilder out = new StringBuilder();
+              private final Set<String> injected = new HashSet<>();
+              private TextView view;
+              private ScrollView scroll;
+              private File logFile;
+              private volatile boolean loading;
+              private boolean hooked;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+
+                  logFile = new File(getFilesDir(), "mclab-load.log");
+                  final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+                  Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+                      appendLog("JAVA ÇÖKMESİ (" + t.getName() + "): " + android.util.Log.getStackTraceString(e));
+                      if (prev != null) {
+                          prev.uncaughtException(t, e);
+                      }
+                  });
+
+                  int pad = (int) (12 * getResources().getDisplayMetrics().density);
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(0xFF101418);
+                  root.setPadding(pad, pad * 3, pad, pad);
+
+                  LinearLayout row = new LinearLayout(this);
+                  row.setOrientation(LinearLayout.HORIZONTAL);
+
+                  Button scanBtn = new Button(this);
+                  scanBtn.setText("Tara");
+                  Button startBtn = new Button(this);
+                  startBtn.setText("Başlat");
+                  Button copyBtn = new Button(this);
+                  copyBtn.setText("Kopyala");
+                  Button symBtn = new Button(this);
+                  symBtn.setText("Semboller");
+                  row.addView(scanBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                  row.addView(startBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                  row.addView(copyBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                  row.addView(symBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+                  view = new TextView(this);
+                  view.setTextColor(0xFFE6EDF3);
+                  view.setTypeface(Typeface.MONOSPACE);
+                  view.setTextSize(12);
+                  view.setTextIsSelectable(true);
+
+                  scroll = new ScrollView(this);
+                  scroll.addView(view);
+
+                  root.addView(row, new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+                  LinearLayout row2 = new LinearLayout(this);
+                  row2.setOrientation(LinearLayout.HORIZONTAL);
+                  Button strBtn = new Button(this);
+                  strBtn.setText("Dizeler");
+                  row2.addView(strBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                  root.addView(row2, new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+                  root.addView(scroll, new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+                  setContentView(root);
+
+                  scanBtn.setOnClickListener(v -> {
+                      if (!loading) {
+                          scan();
+                      }
+                  });
+                  symBtn.setOnClickListener(v -> {
+                      if (loading) {
+                          return;
+                      }
+                      loading = true;
+                      out.setLength(0);
+                      logFile.delete();
+                      new Thread(() -> {
+                          try {
+                              scanSymbols();
+                          } catch (Throwable ex) {
+                              say("SEMBOL TARAMA HATASI: " + ex);
+                          }
+                          loading = false;
+                      }, "mclab-sym").start();
+                  });
+                  strBtn.setOnClickListener(v -> {
+                      if (loading) {
+                          return;
+                      }
+                      loading = true;
+                      out.setLength(0);
+                      logFile.delete();
+                      new Thread(() -> {
+                          try {
+                              scanStrings();
+                          } catch (Throwable ex) {
+                              say("DIZGE TARAMA HATASI: " + ex);
+                          }
+                          loading = false;
+                      }, "mclab-str").start();
+                  });
+                  startBtn.setOnClickListener(v -> startGame());
+                  copyBtn.setOnClickListener(v -> {
+                      ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                      cm.setPrimaryClip(ClipData.newPlainText("mclab", out.toString()));
+                      Toast.makeText(this, "Kopyalandı", Toast.LENGTH_SHORT).show();
+                  });
+
+                  showIntro();
+              }
+
+              private void showIntro() {
+                  out.setLength(0);
+                  add("MCLab (aşama 4b)");
+                  add("Tara: Minecraft'ı inceler.");
+                  add("Başlat: oyunun gerçek ekranını bu uygulamanın içinde açmayı dener.");
+                  add("Semboller: oyunun içindeki fonksiyon adlarına bakar.");
+                  add("Dizeler: oyunun içinde sınıf adları kalmış mı diye bakar.");
+                  add("Çökerse uygulama kapanır. Tekrar açınca günlük ve çökme kaydı burada görünür.");
+                  String prev = readLog();
+                  if (prev != null) {
+                      add("");
+                      add("— Önceki günlük —");
+                      add(prev);
+                  }
+                  showExitInfo();
+                  flush();
+              }
+
+              // ----------------------------------------------------------- çökme kaydı
+
+              /** Android'in tuttuğu "bu uygulama nasıl kapandı" kaydı. Native çökmede çökme raporunu da verir. */
+              private void showExitInfo() {
+                  if (Build.VERSION.SDK_INT < 30) {
+                      return;
+                  }
+                  try {
+                      android.app.ActivityManager am =
+                              (android.app.ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+                      List<android.app.ApplicationExitInfo> list =
+                              am.getHistoricalProcessExitReasons(getPackageName(), 0, 3);
+                      if (list.isEmpty()) {
+                          return;
+                      }
+                      add("");
+                      add("— Android'in süreç çıkış kaydı —");
+                      for (android.app.ApplicationExitInfo e : list) {
+                          add(reasonName(e.getReason()) + " | durum=" + e.getStatus()
+                                  + " | " + new java.util.Date(e.getTimestamp()) + " | " + e.getDescription());
+                          if (e.getReason() == android.app.ApplicationExitInfo.REASON_CRASH_NATIVE) {
+                              java.io.InputStream in = e.getTraceInputStream();
+                              if (in == null) {
+                                  add("    (çökme raporu yok)");
+                              } else {
+                                  try (java.io.InputStream is = in) {
+                                      addTraceHighlights(is);
+                                  }
+                              }
+                          }
+                      }
+                  } catch (Throwable t) {
+                      add("çıkış kaydı okunamadı: " + t);
+                  }
+              }
+
+              private static String reasonName(int r) {
+                  switch (r) {
+                      case 0: return "UNKNOWN";
+                      case 1: return "EXIT_SELF";
+                      case 2: return "SIGNALED";
+                      case 3: return "LOW_MEMORY";
+                      case 4: return "CRASH";
+                      case 5: return "CRASH_NATIVE";
+                      case 6: return "ANR";
+                      case 7: return "INITIALIZATION_FAILURE";
+                      case 8: return "PERMISSION_CHANGE";
+                      case 9: return "EXCESSIVE_RESOURCE_USAGE";
+                      case 10: return "USER_REQUESTED";
+                      case 11: return "USER_STOPPED";
+                      case 12: return "DEPENDENCY_DIED";
+                      case 13: return "OTHER";
+                      case 14: return "FREEZER";
+                      default: return "KOD " + r;
+                  }
+              }
+
+              /** Çökme raporundaki abort mesajını (varsa) tam olarak, yoksa ilgili satırları gösterir. */
+              private void addTraceHighlights(java.io.InputStream in) throws IOException {
+                  java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                  byte[] buf = new byte[8192];
+                  int n;
+                  int total = 0;
+                  while (total < 600000 && (n = in.read(buf)) > 0) {
+                      bos.write(buf, 0, n);
+                      total += n;
+                  }
+                  byte[] d = bos.toByteArray();
+                  List<String> strs = new ArrayList<>();
+                  StringBuilder cur = new StringBuilder();
+                  for (byte x : d) {
+                      if (x >= 32 && x < 127) {
+                          cur.append((char) x);
+                      } else {
+                          if (cur.length() >= 6) {
+                              strs.add(cur.toString());
+                          }
+                          cur.setLength(0);
+                      }
+                  }
+                  if (cur.length() >= 6) {
+                      strs.add(cur.toString());
+                  }
+
+                  int start = -1;
+                  for (int i = 0; i < strs.size(); i++) {
+                      String s = strs.get(i);
+                      if (s.contains("DETECTED") || s.contains("bort message")) {
+                          start = i;
+                          break;
+                      }
+                  }
+                  if (start >= 0) {
+                      for (int i = start; i < strs.size() && i < start + 14; i++) {
+                          String s = strs.get(i);
+                          add("    " + (s.length() > 500 ? s.substring(0, 500) : s));
+                      }
+                      return;
+                  }
+
+                  int shown = 0;
+                  String last = "";
+                  for (String s : strs) {
+                      boolean hit = s.contains(".so") || s.contains("JNI") || s.contains("SIG")
+                              || s.contains("signal") || s.contains("FindClass") || s.contains("Exception");
+                      if (!hit || s.equals(last)) {
+                          continue;
+                      }
+                      last = s;
+                      add("    " + (s.length() > 300 ? s.substring(0, 300) : s));
+                      if (++shown >= 40) {
+                          break;
+                      }
+                  }
+                  if (shown == 0) {
+                      add("    (okunabilir satır bulunamadı, " + d.length + " bayt)");
+                  }
+              }
+
+              // ------------------------------------------------------------- başlatma
+
+              private void startGame() {
+                  if (loading) {
+                      return;
+                  }
+                  loading = true;
+                  out.setLength(0);
+                  logFile.delete();
+                  new Thread(() -> {
+                      try {
+                          prepareAndLaunch();
+                      } catch (Throwable t) {
+                          say("BEKLENMEYEN HATA: " + t);
+                      }
+                      loading = false;
+                  }, "mclab-start").start();
+              }
+
+              private void prepareAndLaunch() throws Exception {
+                  say("Başlat (aşama 4b), süreç " + android.os.Process.myPid());
+                  PackageManager pm = getPackageManager();
+                  ApplicationInfo gai = pm.getApplicationInfo(MC, 0);
+
+                  File libDir = new File(getFilesDir(), "mc/lib");
+                  if (!libDir.isDirectory() && !libDir.mkdirs()) {
+                      say("lib klasörü oluşturulamadı: " + libDir);
+                      return;
+                  }
+
+                  say("1/5 Kütüphaneler kopyalanıyor");
+                  for (String name : LIBS) {
+                      File src = new File(gai.nativeLibraryDir, name);
+                      File dst = new File(libDir, name);
+                      if (!src.isFile()) {
+                          say("  yok: " + name);
+                          continue;
+                      }
+                      if (dst.isFile() && dst.length() == src.length()) {
+                          say("  hazır: " + name);
+                          continue;
+                      }
+                      say("  kopyalanıyor: " + name + " (" + (src.length() / 1048576) + " MB)");
+                      copyFile(src, dst);
+                  }
+
+                  List<String> apks = new ArrayList<>();
+                  apks.add(gai.sourceDir);
+                  if (gai.splitSourceDirs != null) {
+                      for (String s : gai.splitSourceDirs) {
+                          apks.add(s);
+                      }
+                  }
+
+                  say("2/5 Oyunun dex'i yamalanıp yükleyiciye ekleniyor");
+                  ClassLoader cl = getClassLoader();
+                  for (File p : patchGameDex(apks, new File(getFilesDir(), "mc/dex"))) {
+                      addDex(cl, p.getAbsolutePath());
+                  }
+                  for (String apk : apks) {
+                      addDex(cl, apk);
+                  }
+                  addNativePath(cl, libDir.getAbsolutePath());
+                  try {
+                      Class<?> c = Class.forName(GAME_ACTIVITY, false, cl);
+                      say("  MainActivity bizim yükleyiciden çözülüyor, üst sınıf: " + c.getSuperclass().getName());
+                  } catch (Throwable t) {
+                      say("  MainActivity bulunamıyor: " + t);
+                      return;
+                  }
+
+                  say("3/5 Kütüphaneler bağımlılık sırasıyla yükleniyor");
+                  diagnoseNetwork();
+                  if (!loadLibsInOrder(libDir)) {
+                      say("libminecraftpe.so yüklenemedi, oyunun ekranı açılmıyor.");
+                      return;
+                  }
+
+                  say("4/5 Oyunun kaynakları (resource, asset) ekleniyor");
+                  addResources(apks);
+                  checkHiddenField(cl, "Application'dan önce");
+                  initComponentFactory(cl);
+                  runGameApplication(gai, cl);
+                  checkHiddenField(cl, "factory ve Application sonrası");
+
+                  say("5/5 Oyunun ekranı açılıyor");
+                  runOnUiThread(() -> {
+                      try {
+                          Intent i = new Intent();
+                          i.setComponent(new ComponentName(getPackageName(), GAME_ACTIVITY));
+                          startActivity(i);
+                          say("  startActivity gönderildi. Açılmazsa ya da çökerse uygulamayı yeniden aç.");
+                      } catch (Throwable t) {
+                          say("  startActivity BAŞARISIZ: " + t);
+                      }
+                  });
+              }
+
+              // ------------------------------------------------- dex yamalama ve kütüphane yükleme
+
+              /**
+               * Oyunun MainActivity sınıfının static bloğu System.loadLibrary çağrıyor ve null isimle çöküyor.
+               * Bu sınıf dex dosyasındaki o çağrıları boş komuta (nop) çevirir, sonra dex'in sağlama
+               * toplamlarını (Adler32 ve SHA-1) yeniden yazar. Kütüphaneleri biz önceden yükleriz.
+               */
+              private static final class DexPatch {
+                  static int u16(byte[] b, int o) {
+                      return (b[o] & 0xff) | ((b[o + 1] & 0xff) << 8);
+                  }
+
+                  static int u32(byte[] b, int o) {
+                      return (b[o] & 0xff) | ((b[o + 1] & 0xff) << 8) | ((b[o + 2] & 0xff) << 16) | ((b[o + 3] & 0xff) << 24);
+                  }
+
+                  static int[] uleb(byte[] b, int o) {
+                      int r = 0;
+                      int s = 0;
+                      int x;
+                      do {
+                          x = b[o++] & 0xff;
+                          r |= (x & 0x7f) << s;
+                          s += 7;
+                      } while ((x & 0x80) != 0);
+                      return new int[]{r, o};
+                  }
+
+                  static String str(byte[] b, int strOff, int idx) {
+                      int o = u32(b, strOff + 4 * idx);
+                      int p = uleb(b, o)[1];
+                      int e = p;
+                      while (b[e] != 0) {
+                          e++;
+                      }
+                      return new String(b, p, e - p, StandardCharsets.UTF_8);
+                  }
+
+                  static int len(int op) {
+                      if (op == 0x18) {
+                          return 5;
+                      }
+                      if (op == 0xfa || op == 0xfb) {
+                          return 4;
+                      }
+                      if (op == 0x02 || op == 0x05 || op == 0x08 || op == 0x13 || op == 0x15 || op == 0x16
+                              || op == 0x19 || op == 0x1a || op == 0x1c || op == 0x1f || op == 0x20 || op == 0x22
+                              || op == 0x23 || op == 0x29 || op == 0xfe || op == 0xff
+                              || (op >= 0x2d && op <= 0x3d) || (op >= 0x44 && op <= 0x6d)
+                              || (op >= 0x90 && op <= 0xaf) || (op >= 0xd0 && op <= 0xe2)) {
+                          return 2;
+                      }
+                      if (op == 0x03 || op == 0x06 || op == 0x09 || op == 0x14 || op == 0x17 || op == 0x1b
+                              || op == 0x24 || op == 0x25 || op == 0x26 || op == 0x2a || op == 0x2b || op == 0x2c
+                              || op == 0xfc || op == 0xfd
+                              || (op >= 0x6e && op <= 0x72) || (op >= 0x74 && op <= 0x78)) {
+                          return 3;
+                      }
+                      return 1;
+                  }
+
+                  /** className içindeki methodName metodunda System.loadLibrary çağrılarını nop yapar. Kaç tane yaptığını döner. */
+                  static int patch(byte[] b, List<String> log, String className, String methodName) {
+                      if (b.length < 112 || b[0] != 'd' || b[1] != 'e' || b[2] != 'x') {
+                          return 0;
+                      }
+                      int strOff = u32(b, 60);
+                      int typeN = u32(b, 64);
+                      int typeOff = u32(b, 68);
+                      int methN = u32(b, 88);
+                      int methOff = u32(b, 92);
+                      int clsN = u32(b, 96);
+                      int clsOff = u32(b, 100);
+
+                      int sysType = -1;
+                      int actType = -1;
+                      for (int i = 0; i < typeN; i++) {
+                          String s = str(b, strOff, u32(b, typeOff + 4 * i));
+                          if (s.equals("Ljava/lang/System;")) {
+                              sysType = i;
+                          } else if (s.equals(className)) {
+                              actType = i;
+                          }
+                      }
+                      if (sysType < 0 || actType < 0) {
+                          return 0;
+                      }
+                      int loadLib = -1;
+                      for (int i = 0; i < methN; i++) {
+                          int o = methOff + 8 * i;
+                          if (u16(b, o) == sysType && str(b, strOff, u32(b, o + 4)).equals("loadLibrary")) {
+                              loadLib = i;
+                              break;
+                          }
+                      }
+                      if (loadLib < 0) {
+                          log.add(className + " bu dex'te, ama dex System.loadLibrary'yi hiç çağırmıyor");
+                          return 0;
+                      }
+                      int cd = 0;
+                      for (int i = 0; i < clsN; i++) {
+                          int o = clsOff + 32 * i;
+                          if (u32(b, o) == actType) {
+                              cd = u32(b, o + 24);
+                              break;
+                          }
+                      }
+                      if (cd == 0) {
+                          return 0;
+                      }
+
+                      int[] r = uleb(b, cd);
+                      int sf = r[0];
+                      r = uleb(b, r[1]);
+                      int inf = r[0];
+                      r = uleb(b, r[1]);
+                      int dm = r[0];
+                      r = uleb(b, r[1]);
+                      int o = r[1];
+                      for (int i = 0; i < (sf + inf) * 2; i++) {
+                          o = uleb(b, o)[1];
+                      }
+                      int mi = 0;
+                      int code = 0;
+                      for (int i = 0; i < dm; i++) {
+                          r = uleb(b, o);
+                          mi += r[0];
+                          o = r[1];
+                          o = uleb(b, o)[1];
+                          r = uleb(b, o);
+                          int co = r[0];
+                          o = r[1];
+                          if (co != 0 && str(b, strOff, u32(b, methOff + 8 * mi + 4)).equals(methodName)) {
+                              code = co;
+                              break;
+                          }
+                      }
+                      if (code == 0) {
+                          log.add(className + "." + methodName + " bulunamadı");
+                          return 0;
+                      }
+
+                      int size = u32(b, code + 12);
+                      int ip = code + 16;
+                      log.add(className + "." + methodName + " bulundu (" + size + " komut birimi)");
+                      int i = 0;
+                      int count = 0;
+                      int lastStr = -1;
+                      while (i < size) {
+                          int at = ip + 2 * i;
+                          int u = u16(b, at);
+                          int op = u & 0xff;
+                          if (op == 0 && u != 0) {
+                              if (u == 0x100) {
+                                  i += u16(b, at + 2) * 2 + 4;
+                              } else if (u == 0x200) {
+                                  i += u16(b, at + 2) * 4 + 2;
+                              } else {
+                                  i += (int) (((long) u16(b, at + 2) * (u32(b, at + 4) & 0xffffffffL) + 1) / 2) + 4;
+                              }
+                              continue;
+                          }
+                          if (op == 0x1a) {
+                              lastStr = u16(b, at + 2);
+                          } else if (op == 0x1b) {
+                              lastStr = u32(b, at + 2);
+                          } else if ((op == 0x71 || op == 0x77) && u16(b, at + 2) == loadLib) {
+                              log.add("loadLibrary çağrısı nop yapıldı (en yakın önceki dize: "
+                                      + (lastStr >= 0 ? "\"" + str(b, strOff, lastStr) + "\"" : "yok") + ")");
+                              for (int k = 0; k < 6; k++) {
+                                  b[at + k] = 0;
+                              }
+                              count++;
+                          }
+                          i += len(op);
+                      }
+                      if (count > 0) {
+                          fixHashes(b);
+                      } else {
+                          log.add("static blokta System.loadLibrary çağrısı yok");
+                      }
+                      return count;
+                  }
+
+                  /**
+                   * inClass.inMethod içindeki ownerClass.callName çağrılarını (invoke-virtual) nop yapar.
+                   * Hem direct hem virtual metotlara bakar. Kaç çağrı yaptığını döner.
+                   * Kullanım: libHttpClient'ın NetworkObserver.Initialize'ı ConnectivityManager null olunca
+                   * registerNetworkCallback'te NPE atıyor; bu çağrıyı boşa çevirip çökmeyi önleriz.
+                   */
+                  static int patchCall(byte[] b, List<String> log, String inClass, String inMethod,
+                                       String ownerClass, String callName) {
+                      if (b.length < 112 || b[0] != 'd' || b[1] != 'e' || b[2] != 'x') {
+                          return 0;
+                      }
+                      int strOff = u32(b, 60);
+                      int typeN = u32(b, 64);
+                      int typeOff = u32(b, 68);
+                      int methN = u32(b, 88);
+                      int methOff = u32(b, 92);
+                      int clsN = u32(b, 96);
+                      int clsOff = u32(b, 100);
+
+                      int inType = -1;
+                      int ownType = -1;
+                      for (int i = 0; i < typeN; i++) {
+                          String s = str(b, strOff, u32(b, typeOff + 4 * i));
+                          if (s.equals(inClass)) {
+                              inType = i;
+                          }
+                          if (s.equals(ownerClass)) {
+                              ownType = i;
+                          }
+                      }
+                      if (inType < 0 || ownType < 0) {
+                          return 0;
+                      }
+                      Set<Integer> calls = new HashSet<>();
+                      for (int i = 0; i < methN; i++) {
+                          int mo = methOff + 8 * i;
+                          if (u16(b, mo) == ownType && str(b, strOff, u32(b, mo + 4)).equals(callName)) {
+                              calls.add(i);
+                          }
+                      }
+                      if (calls.isEmpty()) {
+                          return 0;
+                      }
+                      int cd = 0;
+                      for (int i = 0; i < clsN; i++) {
+                          int co = clsOff + 32 * i;
+                          if (u32(b, co) == inType) {
+                              cd = u32(b, co + 24);
+                              break;
+                          }
+                      }
+                      if (cd == 0) {
+                          return 0;
+                      }
+
+                      int[] r = uleb(b, cd);
+                      int sf = r[0];
+                      r = uleb(b, r[1]);
+                      int inf = r[0];
+                      r = uleb(b, r[1]);
+                      int dm = r[0];
+                      r = uleb(b, r[1]);
+                      int vm = r[0];
+                      int p = r[1];
+                      for (int i = 0; i < (sf + inf) * 2; i++) {
+                          p = uleb(b, p)[1];
+                      }
+
+                      int total = 0;
+                      boolean found = false;
+                      for (int list = 0; list < 2; list++) {
+                          int n = list == 0 ? dm : vm;
+                          int mi = 0;
+                          for (int i = 0; i < n; i++) {
+                              r = uleb(b, p);
+                              mi += r[0];
+                              p = r[1];
+                              p = uleb(b, p)[1];
+                              r = uleb(b, p);
+                              int code = r[0];
+                              p = r[1];
+                              if (code == 0 || !str(b, strOff, u32(b, methOff + 8 * mi + 4)).equals(inMethod)) {
+                                  continue;
+                              }
+                              found = true;
+                              int size = u32(b, code + 12);
+                              int ip = code + 16;
+                              log.add(inClass + "." + inMethod + " bulundu (" + size + " komut birimi)");
+                              int k = 0;
+                              while (k < size) {
+                                  int at = ip + 2 * k;
+                                  int u = u16(b, at);
+                                  int op = u & 0xff;
+                                  if (op == 0 && u != 0) {
+                                      if (u == 0x100) {
+                                          k += u16(b, at + 2) * 2 + 4;
+                                      } else if (u == 0x200) {
+                                          k += u16(b, at + 2) * 4 + 2;
+                                      } else {
+                                          k += (int) (((long) u16(b, at + 2) * (u32(b, at + 4) & 0xffffffffL) + 1) / 2) + 4;
+                                      }
+                                      continue;
+                                  }
+                                  if ((op == 0x6e || op == 0x74) && calls.contains(u16(b, at + 2))) {
+                                      log.add(ownerClass + "." + callName + " çağrısı nop yapıldı");
+                                      for (int z = 0; z < 6; z++) {
+                                          b[at + z] = 0;
+                                      }
+                                      total++;
+                                  }
+                                  k += len(op);
+                              }
+                          }
+                      }
+                      if (!found) {
+                          log.add(inClass + "." + inMethod + " bulunamadı");
+                      } else if (total == 0) {
+                          log.add(inMethod + " içinde " + callName + " çağrısı yok");
+                      }
+                      if (total > 0) {
+                          fixHashes(b);
+                      }
+                      return total;
+                  }
+
+                  /**
+                   * inClass içinde adı inMethod, dönüş tipi retType olan metotlardan en büyüğünün başına
+                   * "const/4 v0, 0; return-object v0" yazar (yani metot hep null döner). Kaç metot yaptığını döner.
+                   * Kullanım: ResourcesCompat.loadFont. AppCompat, font bulunamayınca null dönmesini tolere eder.
+                   */
+                  static int patchReturnNull(byte[] b, List<String> log, String inClass, String inMethod, String retType) {
+                      if (b.length < 112 || b[0] != 'd' || b[1] != 'e' || b[2] != 'x') {
+                          return 0;
+                      }
+                      int strOff = u32(b, 60);
+                      int typeN = u32(b, 64);
+                      int typeOff = u32(b, 68);
+                      int protoOff = u32(b, 76);
+                      int methOff = u32(b, 92);
+                      int clsN = u32(b, 96);
+                      int clsOff = u32(b, 100);
+
+                      int inType = -1;
+                      int retIdx = -1;
+                      for (int i = 0; i < typeN; i++) {
+                          String s = str(b, strOff, u32(b, typeOff + 4 * i));
+                          if (s.equals(inClass)) {
+                              inType = i;
+                          }
+                          if (s.equals(retType)) {
+                              retIdx = i;
+                          }
+                      }
+                      if (inType < 0 || retIdx < 0) {
+                          return 0;
+                      }
+                      int cd = 0;
+                      for (int i = 0; i < clsN; i++) {
+                          int co = clsOff + 32 * i;
+                          if (u32(b, co) == inType) {
+                              cd = u32(b, co + 24);
+                              break;
+                          }
+                      }
+                      if (cd == 0) {
+                          return 0;
+                      }
+
+                      int[] r = uleb(b, cd);
+                      int sf = r[0];
+                      r = uleb(b, r[1]);
+                      int inf = r[0];
+                      r = uleb(b, r[1]);
+                      int dm = r[0];
+                      r = uleb(b, r[1]);
+                      int vm = r[0];
+                      int p = r[1];
+                      for (int i = 0; i < (sf + inf) * 2; i++) {
+                          p = uleb(b, p)[1];
+                      }
+
+                      int best = 0;
+                      int bestSize = 0;
+                      int candidates = 0;
+                      for (int list = 0; list < 2; list++) {
+                          int n = list == 0 ? dm : vm;
+                          int mi = 0;
+                          for (int i = 0; i < n; i++) {
+                              r = uleb(b, p);
+                              mi += r[0];
+                              p = r[1];
+                              p = uleb(b, p)[1];
+                              r = uleb(b, p);
+                              int code = r[0];
+                              p = r[1];
+                              if (code == 0 || !str(b, strOff, u32(b, methOff + 8 * mi + 4)).equals(inMethod)) {
+                                  continue;
+                              }
+                              int protoIdx = u16(b, methOff + 8 * mi + 2);
+                              if (u32(b, protoOff + 12 * protoIdx + 4) != retIdx) {
+                                  continue;
+                              }
+                              candidates++;
+                              int size = u32(b, code + 12);
+                              if (size > bestSize) {
+                                  bestSize = size;
+                                  best = code;
+                              }
+                          }
+                      }
+                      if (best == 0 || bestSize < 2) {
+                          log.add(inClass + "." + inMethod + " bulunamadı");
+                          return 0;
+                      }
+                      log.add(inClass + "." + inMethod + ": " + candidates + " aday, en büyüğü (" + bestSize
+                              + " komut birimi) hep null dönecek şekilde yamalandı");
+                      b[best + 16] = 0x12;
+                      b[best + 17] = 0x00;
+                      b[best + 18] = 0x11;
+                      b[best + 19] = 0x00;
+                      fixHashes(b);
+                      return 1;
+                  }
+
+                  // ---- inceleme (dex'i değiştirmez): bir metodun başvurduğu isimleri okunur biçimde listeler ----
+
+                  static final String[] IGET_PUT = {"iget", "iget-wide", "iget-object", "iget-boolean", "iget-byte",
+                          "iget-char", "iget-short", "iput", "iput-wide", "iput-object", "iput-boolean", "iput-byte",
+                          "iput-char", "iput-short"};
+                  static final String[] SGET_PUT = {"sget", "sget-wide", "sget-object", "sget-boolean", "sget-byte",
+                          "sget-char", "sget-short", "sput", "sput-wide", "sput-object", "sput-boolean", "sput-byte",
+                          "sput-char", "sput-short"};
+                  static final String[] INVOKES = {"invoke-virtual", "invoke-super", "invoke-direct", "invoke-static",
+                          "invoke-interface"};
+                  static final String METHOD_TYPE = "Ljava/lang/reflect/Method;";
+
+                  static String tname(byte[] b, int idx) {
+                      return str(b, u32(b, 60), u32(b, u32(b, 68) + 4 * idx));
+                  }
+
+                  static String fname(byte[] b, int idx) {
+                      int fo = u32(b, 84) + 8 * idx;
+                      return tname(b, u16(b, fo)) + "." + str(b, u32(b, 60), u32(b, fo + 4)) + ":" + tname(b, u16(b, fo + 2));
+                  }
+
+                  static String mname(byte[] b, int idx) {
+                      int mo = u32(b, 92) + 8 * idx;
+                      String shorty = str(b, u32(b, 60), u32(b, u32(b, 76) + 12 * u16(b, mo + 2)));
+                      return tname(b, u16(b, mo)) + "." + str(b, u32(b, 60), u32(b, mo + 4)) + " [" + shorty + "]";
+                  }
+
+                  /** Komut isimli bir şeye başvuruyorsa okunur satırını, yoksa null döner. */
+                  static String describe(byte[] b, int at) {
+                      int op = u16(b, at) & 0xff;
+                      if (op == 0x1a) {
+                          return "const-string \"" + str(b, u32(b, 60), u16(b, at + 2)) + "\"";
+                      }
+                      if (op == 0x1c) {
+                          return "const-class " + tname(b, u16(b, at + 2));
+                      }
+                      if (op == 0x1f) {
+                          return "check-cast " + tname(b, u16(b, at + 2));
+                      }
+                      if (op == 0x22) {
+                          return "new-instance " + tname(b, u16(b, at + 2));
+                      }
+                      if (op >= 0x52 && op <= 0x5f) {
+                          return IGET_PUT[op - 0x52] + " " + fname(b, u16(b, at + 2));
+                      }
+                      if (op >= 0x60 && op <= 0x6d) {
+                          return SGET_PUT[op - 0x60] + " " + fname(b, u16(b, at + 2));
+                      }
+                      if (op >= 0x6e && op <= 0x72) {
+                          return INVOKES[op - 0x6e] + " " + mname(b, u16(b, at + 2));
+                      }
+                      if (op >= 0x74 && op <= 0x78) {
+                          return INVOKES[op - 0x74] + "/range " + mname(b, u16(b, at + 2));
+                      }
+                      if (op == 0x38 || op == 0x39) {
+                          return (op == 0x38 ? "if-eqz" : "if-nez") + " (" + (short) u16(b, at + 2) + ")";
+                      }
+                      if (op == 0x0e) {
+                          return "return-void";
+                      }
+                      return null;
+                  }
+
+                  /** Sınıfın kodu olan metotlarını {ad, kodOffset} olarak döner; sınıf bu dex'te tanımlı değilse null. */
+                  static List<Object[]> classMethods(byte[] b, String className) {
+                      if (b.length < 112 || b[0] != 'd' || b[1] != 'e' || b[2] != 'x') {
+                          return null;
+                      }
+                      int strOff = u32(b, 60);
+                      int typeN = u32(b, 64);
+                      int typeOff = u32(b, 68);
+                      int methOff = u32(b, 92);
+                      int clsN = u32(b, 96);
+                      int clsOff = u32(b, 100);
+                      int t = -1;
+                      for (int i = 0; i < typeN; i++) {
+                          if (str(b, strOff, u32(b, typeOff + 4 * i)).equals(className)) {
+                              t = i;
+                              break;
+                          }
+                      }
+                      if (t < 0) {
+                          return null;
+                      }
+                      int cd = 0;
+                      for (int i = 0; i < clsN; i++) {
+                          int co = clsOff + 32 * i;
+                          if (u32(b, co) == t) {
+                              cd = u32(b, co + 24);
+                              break;
+                          }
+                      }
+                      if (cd == 0) {
+                          return null;
+                      }
+                      int[] r = uleb(b, cd);
+                      int sf = r[0];
+                      r = uleb(b, r[1]);
+                      int inf = r[0];
+                      r = uleb(b, r[1]);
+                      int dm = r[0];
+                      r = uleb(b, r[1]);
+                      int vm = r[0];
+                      int p = r[1];
+                      for (int i = 0; i < (sf + inf) * 2; i++) {
+                          p = uleb(b, p)[1];
+                      }
+                      List<Object[]> res = new ArrayList<>();
+                      for (int list = 0; list < 2; list++) {
+                          int n = list == 0 ? dm : vm;
+                          int mi = 0;
+                          for (int i = 0; i < n; i++) {
+                              r = uleb(b, p);
+                              mi += r[0];
+                              p = r[1];
+                              p = uleb(b, p)[1];
+                              r = uleb(b, p);
+                              p = r[1];
+                              if (r[0] != 0) {
+                                  res.add(new Object[]{str(b, strOff, u32(b, methOff + 8 * mi + 4)), r[0]});
+                              }
+                          }
+                      }
+                      return res;
+                  }
+
+                  /** Komut dizisini gezer; payload'ları atlar. her komut için visitor.at(offset, op) çağrılır. */
+                  interface Visit {
+                      void at(int at, int op);
+                  }
+
+                  static void walk(byte[] b, int code, Visit v) {
+                      int size = u32(b, code + 12);
+                      int ip = code + 16;
+                      int i = 0;
+                      while (i < size) {
+                          int at = ip + 2 * i;
+                          int u = u16(b, at);
+                          int op = u & 0xff;
+                          if (op == 0 && u != 0) {
+                              if (u == 0x100) {
+                                  i += u16(b, at + 2) * 2 + 4;
+                              } else if (u == 0x200) {
+                                  i += u16(b, at + 2) * 4 + 2;
+                              } else {
+                                  i += (int) (((long) u16(b, at + 2) * (u32(b, at + 4) & 0xffffffffL) + 1) / 2) + 4;
+                              }
+                              continue;
+                          }
+                          v.at(at, op);
+                          i += len(op);
+                      }
+                  }
+
+                  /**
+                   * className.methodName metodunun başvurduğu isimleri log'a yazar. Metotta okunan,
+                   * java.lang.reflect.Method türündeki alanlar için de, o alanı sınıftaki hangi metodun
+                   * yazdığını ve yazmadan hemen önceki başvuruları gösterir.
+                   */
+                  static void inspect(byte[] b, List<String> log, String className, String methodName) {
+                      List<Object[]> ms = classMethods(b, className);
+                      if (ms == null) {
+                          return;
+                      }
+                      final Set<Integer> methodFields = new java.util.LinkedHashSet<>();
+                      for (Object[] m : ms) {
+                          if (!m[0].equals(methodName)) {
+                              continue;
+                          }
+                          final List<String> lines = new ArrayList<>();
+                          final byte[] bb = b;
+                          walk(b, (Integer) m[1], (at, op) -> {
+                              String s = describe(bb, at);
+                              if (s != null && lines.size() < 80) {
+                                  lines.add("      " + s);
+                              }
+                              boolean readsField = op == 0x54 || op == 0x62;
+                              if (readsField) {
+                                  int f = u16(bb, at + 2);
+                                  if (tname(bb, u16(bb, u32(bb, 84) + 8 * f + 2)).equals(METHOD_TYPE)) {
+                                      methodFields.add(f);
+                                  }
+                              }
+                          });
+                          log.add(className + "." + methodName + " içeriği (" + lines.size() + " başvuru):");
+                          log.addAll(lines);
+                      }
+                      if (methodFields.isEmpty()) {
+                          log.add(methodName + " içinde Method türünde alan okunmuyor (başka yerden gelen bir değer olabilir)");
+                          return;
+                      }
+                      for (final int f : methodFields) {
+                          log.add("Method alanı " + fname(b, f) + " şu metotlarda yazılıyor:");
+                          lastHidden = fname(b, f);
+                          int found = 0;
+                          for (Object[] m : ms) {
+                              final List<String> recent = new ArrayList<>();
+                              final List<String> hit = new ArrayList<>();
+                              final byte[] bb = b;
+                              walk(b, (Integer) m[1], (at, op) -> {
+                                  String s = describe(bb, at);
+                                  if (s != null) {
+                                      recent.add("      " + s);
+                                      if (recent.size() > 14) {
+                                          recent.remove(0);
+                                      }
+                                  }
+                                  if ((op == 0x5b || op == 0x69) && u16(bb, at + 2) == f) {
+                                      hit.addAll(recent);
+                                      hit.add("      ---");
+                                      recent.clear();
+                                  }
+                              });
+                              if (!hit.isEmpty()) {
+                                  found++;
+                                  log.add("  metot " + m[0] + ":");
+                                  log.addAll(hit);
+                              }
+                          }
+                          if (found == 0) {
+                              log.add("  MainActivity sınıfında yazan metot yok (alan sahibi sınıf ayrıca taranıyor)");
+                          }
+                      }
+                  }
+
+                  static String lastHidden;
+                  static String lastWriterClinit;
+
+                  interface MVisit {
+                      void at(int methodIdx, int code);
+                  }
+
+                  /** Sınıf verisindeki kodu olan her metot için v.at(metotIndeksi, kodOffset) çağırır. */
+                  static void forEachMethod(byte[] b, int cd, MVisit v) {
+                      int[] r = uleb(b, cd);
+                      int sf = r[0];
+                      r = uleb(b, r[1]);
+                      int inf = r[0];
+                      r = uleb(b, r[1]);
+                      int dm = r[0];
+                      r = uleb(b, r[1]);
+                      int vm = r[0];
+                      int p = r[1];
+                      for (int i = 0; i < (sf + inf) * 2; i++) {
+                          p = uleb(b, p)[1];
+                      }
+                      for (int list = 0; list < 2; list++) {
+                          int n = list == 0 ? dm : vm;
+                          int mi = 0;
+                          for (int i = 0; i < n; i++) {
+                              r = uleb(b, p);
+                              mi += r[0];
+                              p = r[1];
+                              p = uleb(b, p)[1];
+                              r = uleb(b, p);
+                              p = r[1];
+                              if (r[0] != 0) {
+                                  v.at(mi, r[0]);
+                              }
+                          }
+                      }
+                  }
+
+                  /**
+                   * Bu dex'in TÜM sınıflarında desc ("Lsınıf;.alan:Tip") alanına yazan sput-object komutlarını bulur,
+                   * her biri için yazan metodu ve yazmadan önceki 12 komutu log'a koyar. Kaç yer bulduğunu döner.
+                   */
+                  static int findWriters(final byte[] b, final List<String> log, String desc) {
+                      if (b.length < 112 || b[0] != 'd' || b[1] != 'e' || b[2] != 'x') {
+                          return 0;
+                      }
+                      int fieldN = u32(b, 80);
+                      int target = -1;
+                      for (int i = 0; i < fieldN; i++) {
+                          if (fname(b, i).equals(desc)) {
+                              target = i;
+                              break;
+                          }
+                      }
+                      if (target < 0) {
+                          return 0;
+                      }
+                      final int tf = target;
+                      final int clsN = u32(b, 96);
+                      final int clsOff = u32(b, 100);
+                      final int[] count = {0};
+                      for (int c = 0; c < clsN; c++) {
+                          int cd = u32(b, clsOff + 32 * c + 24);
+                          if (cd == 0) {
+                              continue;
+                          }
+                          forEachMethod(b, cd, (mi, code) -> {
+                              final int[] ring = new int[12];
+                              final int[] n = {0};
+                              walk(b, code, (at, op) -> {
+                                  ring[n[0] % 12] = at;
+                                  n[0]++;
+                                  if (op == 0x69 && u16(b, at + 2) == tf && count[0] < 6) {
+                                      count[0]++;
+                                      log.add("yazan metot: " + mname(b, mi));
+                    String mn = mname(b, mi);
+                    if (mn.contains(".<clinit>") && lastWriterClinit == null) {
+                        lastWriterClinit = mn.substring(0, mn.indexOf(".<clinit>"));
+                    }
+                                      int cnt = Math.min(n[0], 12);
+                                      for (int k = cnt; k >= 1; k--) {
+                                          int pos = ring[(n[0] - k) % 12];
+                                          String s = describe(b, pos);
+                                          log.add("      " + (s != null ? s : "op 0x" + Integer.toHexString(u16(b, pos) & 0xff)));
+                                      }
+                                  }
+                              });
+                          });
+                      }
+                      return count[0];
+                  }
+
+                  /** className sınıfının metotlarını ve (ilk 12 metodun) başvurduğu isimleri log'a yazar. */
+                  static void dumpClass(final byte[] b, List<String> log, String className) {
+                      List<Object[]> ms = classMethods(b, className);
+                      if (ms == null) {
+                          return;
+                      }
+                      log.add(className + " bu dex'te tanımlı, metotları (" + ms.size() + "):");
+                      int shown = 0;
+                      for (Object[] m : ms) {
+                          final List<String> lines = new ArrayList<>();
+                          walk(b, (Integer) m[1], (at, op) -> {
+                              String s = describe(b, at);
+                              if (s != null && lines.size() < 24) {
+                                  lines.add("        " + s);
+                              }
+                          });
+                          log.add("    " + m[0] + " (" + u32(b, (Integer) m[1] + 12) + " birim):");
+                          if (shown++ < 12) {
+                              log.addAll(lines);
+                          }
+                      }
+                  }
+
+                  static void fixHashes(byte[] b) {
+                      try {
+                          MessageDigest md = MessageDigest.getInstance("SHA-1");
+                          md.update(b, 32, b.length - 32);
+                          System.arraycopy(md.digest(), 0, b, 12, 20);
+                          Adler32 ad = new Adler32();
+                          ad.update(b, 12, b.length - 12);
+                          long v = ad.getValue();
+                          b[8] = (byte) v;
+                          b[9] = (byte) (v >> 8);
+                          b[10] = (byte) (v >> 16);
+                          b[11] = (byte) (v >> 24);
+                      } catch (Exception e) {
+                          throw new RuntimeException(e);
+                      }
+                  }
+              }
+
+              private static byte[] readAll(InputStream in) throws IOException {
+                  try (InputStream is = in) {
+                      ByteArrayOutputStream bos = new ByteArrayOutputStream(1 << 20);
+                      byte[] buf = new byte[1 << 16];
+                      int n;
+                      while ((n = is.read(buf)) > 0) {
+                          bos.write(buf, 0, n);
+                      }
+                      return bos.toByteArray();
+                  }
+              }
+
+              private static void deleteTree(File f) {
+                  File[] kids = f.listFiles();
+                  if (kids != null) {
+                      for (File k : kids) {
+                          deleteTree(k);
+                      }
+                  }
+                  f.setWritable(true);
+                  f.delete();
+              }
+
+              private void writeReadOnly(File f, byte[] data) throws IOException {
+                  if (f.exists()) {
+                      f.setWritable(true);
+                      f.delete();
+                  }
+                  try (FileOutputStream o = new FileOutputStream(f)) {
+                      o.write(data);
+                      o.getFD().sync();
+                  }
+                  // Android 14+ yazılabilir dex dosyasını yüklemez
+                  f.setReadOnly();
+              }
+
+              /** Oyunun APK'larındaki classes*.dex dosyalarından MainActivity'nin static bloğunu yamalıyıp ayrı dosya olarak yazar. */
+              private List<File> patchGameDex(List<String> apks, File outDir) {
+                  List<File> res = new ArrayList<>();
+                  if (!injected.isEmpty()) {
+                      File[] old = outDir.listFiles((d, n) -> n.endsWith(".dex"));
+                      if (old != null) {
+                          for (File f : old) {
+                              res.add(f);
+                          }
+                      }
+                      say("  bu süreçte dex zaten yamalanıp eklenmiş, yeniden yapılmıyor");
+                      return res;
+                  }
+                  deleteTree(outDir);
+                  if (!outDir.mkdirs()) {
+                      say("  yama klasörü oluşturulamadı: " + outDir);
+                      return res;
+                  }
+                  int n = 0;
+                  int observerPatched = 0;
+                  int fontPatched = 0;
+                  for (String apk : apks) {
+                      try (ZipFile z = new ZipFile(apk)) {
+                          Enumeration<? extends ZipEntry> en = z.entries();
+                          while (en.hasMoreElements()) {
+                              ZipEntry e = en.nextElement();
+                              String nm = e.getName();
+                              if (nm.contains("/") || !nm.startsWith("classes") || !nm.endsWith(".dex")) {
+                                  continue;
+                              }
+                              byte[] data = readAll(z.getInputStream(e));
+                              List<String> log = new ArrayList<>();
+                              int c = DexPatch.patch(data, log, "Lcom/mojang/minecraftpe/MainActivity;", "<clinit>");
+                              int obs = DexPatch.patchCall(data, log, "Lcom/xbox/httpclient/NetworkObserver;", "Initialize",
+                                      "Landroid/net/ConnectivityManager;", "registerNetworkCallback");
+                              observerPatched += obs;
+                              c += obs;
+                              int fnt = DexPatch.patchReturnNull(data, log, "Landroidx/core/content/res/ResourcesCompat;",
+                                      "loadFont", "Landroid/graphics/Typeface;");
+                              fontPatched += fnt;
+                              c += fnt;
+                              try {
+                                  DexPatch.inspect(data, log, "Lcom/mojang/minecraftpe/MainActivity;", "onStart");
+                              } catch (Throwable t) {
+                                  log.add("inceleme hatası: " + t);
+                              }
+                              say("  " + new File(apk).getName() + " / " + nm + ": "
+                                      + (c > 0 ? c + " çağrı yamalandı" : "yama yok"));
+                              for (String l : log) {
+                                  say("    " + l);
+                              }
+                              if (c > 0) {
+                                  File f = new File(outDir, "patched-" + (n++) + ".dex");
+                                  writeReadOnly(f, data);
+                                  res.add(f);
+                              }
+                          }
+                      } catch (Throwable t) {
+                          say("  dex yamalama hatası (" + new File(apk).getName() + "): " + t);
+                      }
+                  }
+                  if (res.isEmpty()) {
+                      say("  UYARI: hiçbir dex yamalanmadı, static blok olduğu gibi çalışacak");
+                  }
+                  if (observerPatched == 0) {
+                      say("  UYARI: NetworkObserver.Initialize yamalanamadı, libHttpClient yine çökebilir");
+                  }
+                  if (DexPatch.lastHidden != null) {
+                      hiddenField = DexPatch.lastHidden;
+                      scanFieldWriters(apks, hiddenField);
+                  } else {
+                      say("  gizli Method alanı bulunamadı (onStart içeriği yukarıda)");
+                  }
+                  if (fontPatched == 0) {
+                      say("  UYARI: ResourcesCompat.loadFont yamalanamadı, yazı tipi yüklemesi yine çökebilir");
+                  }
+                  return res;
+              }
+
+              private String hiddenField;
+              private boolean gameAppStarted;
+
+              private static String javaClassOf(String desc) {
+                  return desc.substring(1, desc.indexOf(';')).replace('/', '.');
+              }
+
+              private static String fieldNameOf(String desc) {
+                  return desc.substring(desc.indexOf('.') + 1, desc.indexOf(':'));
+              }
+
+              private static Throwable rootOf(Throwable t) {
+                  while ((t instanceof java.lang.reflect.InvocationTargetException || t instanceof ExceptionInInitializerError)
+                          && t.getCause() != null) {
+                      t = t.getCause();
+                  }
+                  return t;
+              }
+
+              private static String cut(String s, int n) {
+                  return s.length() > n ? s.substring(0, n) : s;
+              }
+
+              /**
+               * Gizli alanı oyunun AppComponentFactory sınıfının static bloğu dolduruyor (androidx.core.app.CoreComponentFactory).
+               * Android bu sınıfı normalde oyunun kendi sürecinde, Application'dan önce yükler. Bizim süreçte yüklenmediği
+               * için alan boş kalıyordu. Burada sınıfı yükleyip static bloğunu biz çalıştırırız.
+               */
+              private void initComponentFactory(ClassLoader cl) {
+                  String desc = DexPatch.lastWriterClinit != null ? DexPatch.lastWriterClinit : "Landroidx/core/app/CoreComponentFactory;";
+                  String name = javaClassOf(desc);
+                  say("  oyunun component factory'si başlatılıyor: " + name);
+                  try {
+                      Class.forName(name, true, cl);
+                      say("    static blok çalıştı");
+                  } catch (Throwable t) {
+                      Throwable r = rootOf(t);
+                      say("    static blok başarısız: " + r);
+                      say(cut(android.util.Log.getStackTraceString(r), 1500));
+                  }
+              }
+
+
+              /** onStart'ın okuduğu gizli Method alanının şu an dolu mu boş mu olduğunu günlüğe yazar. */
+              private void checkHiddenField(ClassLoader cl, String when) {
+                  if (hiddenField == null) {
+                      return;
+                  }
+                  try {
+                      Class<?> c = Class.forName(javaClassOf(hiddenField), true, cl);
+                      Field f = c.getDeclaredField(fieldNameOf(hiddenField));
+                      f.setAccessible(true);
+                      Object v = f.get(null);
+                      say("  gizli alan (" + when + "): " + (v == null ? "NULL" : "DOLU " + v));
+                  } catch (Throwable t) {
+                      say("  gizli alan (" + when + ") okunamadı: " + t);
+                      Throwable r = rootOf(t);
+                      if (r != t) {
+                          say("    neden: " + r);
+                      }
+                  }
+              }
+
+              /** Gizli alana yazan yerleri oyunun TÜM dex'lerinde arar, alan sahibi sınıfın içeriğini döker. */
+              private void scanFieldWriters(List<String> apks, String desc) {
+                  say("  gizli alan: " + desc);
+                  String ownerDesc = desc.substring(0, desc.indexOf(';') + 1);
+                  int writers = 0;
+                  for (String apk : apks) {
+                      try (ZipFile z = new ZipFile(apk)) {
+                          Enumeration<? extends ZipEntry> en = z.entries();
+                          while (en.hasMoreElements()) {
+                              ZipEntry e = en.nextElement();
+                              String nm = e.getName();
+                              if (nm.contains("/") || !nm.startsWith("classes") || !nm.endsWith(".dex")) {
+                                  continue;
+                              }
+                              byte[] data = readAll(z.getInputStream(e));
+                              List<String> log = new ArrayList<>();
+                              try {
+                                  writers += DexPatch.findWriters(data, log, desc);
+                              } catch (Throwable t) {
+                                  log.add("yazan arama hatası: " + t);
+                              }
+                              try {
+                                  DexPatch.dumpClass(data, log, ownerDesc);
+                              } catch (Throwable t) {
+                                  log.add("sınıf dökümü hatası: " + t);
+                              }
+                              if (!log.isEmpty()) {
+                                  say("  [" + nm + "] alan taraması:\n    " + String.join("\n    ", log));
+                              }
+                          }
+                      } catch (Throwable t) {
+                          say("  alan taraması hatası: " + t);
+                      }
+                  }
+                  say("  gizli alana yazan toplam yer: " + writers);
+              }
+
+              /**
+               * Oyunun kendi açılış sırasını taklit eder: Application.attachBaseContext, provider'lar, Application.onCreate.
+               * Normalde Android bunu oyunun kendi sürecinde yapar. Biz oyunu başka bir uygulamanın içinde açtığımız için
+               * oyunun Application'ı ve provider'ları hiç oluşturulmuyordu.
+               */
+              private void runGameApplication(final ApplicationInfo gai, final ClassLoader cl) {
+                  if (gameAppStarted) {
+                      say("  oyunun Application'ı bu süreçte zaten başlatılmış");
+                      return;
+                  }
+                  gameAppStarted = true;
+                  android.content.pm.ProviderInfo[] tmp = null;
+                  try {
+                      tmp = getPackageManager().getPackageInfo(MC, PackageManager.GET_PROVIDERS).providers;
+                  } catch (Throwable t) {
+                      say("  provider listesi okunamadı: " + t);
+                  }
+                  final android.content.pm.ProviderInfo[] provs = tmp;
+                  final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+                  runOnUiThread(() -> {
+                      try {
+                          say("  oyunun Application sınıfı: " + gai.className);
+                          android.app.Application app = null;
+                          if (gai.className != null) {
+                              Class<?> c = Class.forName(gai.className, true, cl);
+                              java.lang.reflect.Constructor<?> ctor = c.getDeclaredConstructor();
+                              ctor.setAccessible(true);
+                              app = (android.app.Application) ctor.newInstance();
+                              Method attach = android.content.ContextWrapper.class.getDeclaredMethod("attachBaseContext", Context.class);
+                              attach.setAccessible(true);
+                              attach.invoke(app, getApplicationContext());
+                              say("  Application.attachBaseContext çalıştı");
+                          }
+                          if (provs != null) {
+                              for (android.content.pm.ProviderInfo p : provs) {
+                                  boolean known = p.name.startsWith("androidx.") || p.name.startsWith("android.")
+                                          || p.name.startsWith("com.google.") || p.name.startsWith("com.android.")
+                                          || p.name.startsWith("com.mojang.") || p.name.startsWith("com.microsoft.")
+                                          || p.name.startsWith("com.xbox.");
+                                  say("  oyunun provider'ı: " + p.name + (known ? " (bilinen kütüphane, atlandı)" : ""));
+                                  if (known) {
+                                      continue;
+                                  }
+                                  try {
+                                      java.lang.reflect.Constructor<?> pc = Class.forName(p.name, true, cl).getDeclaredConstructor();
+                                      pc.setAccessible(true);
+                                      android.content.ContentProvider cp = (android.content.ContentProvider) pc.newInstance();
+                                      cp.attachInfo(getApplicationContext(), p);
+                                      say("    provider başlatıldı");
+                                  } catch (Throwable t) {
+                                      say("    provider başlatılamadı: " + rootOf(t));
+                                  }
+                              }
+                          }
+                          if (app != null) {
+                              app.onCreate();
+                              say("  Application.onCreate çalıştı");
+                          }
+                      } catch (Throwable t) {
+                          Throwable r = rootOf(t);
+                          say("  Application başlatılamadı: " + r);
+                          say(cut(android.util.Log.getStackTraceString(r), 1500));
+                      } finally {
+                          done.countDown();
+                      }
+                  });
+                  try {
+                      if (!done.await(30, java.util.concurrent.TimeUnit.SECONDS)) {
+                          say("  Application 30 sn içinde bitmedi");
+                      }
+                  } catch (InterruptedException ignored) {
+                      say("  Application beklemesi kesildi");
+                  }
+              }
+
+              /** ELF64 dosyasının DT_NEEDED listesi (bağımlı olduğu kütüphane adları). */
+              private static List<String> elfNeeded(File f) throws IOException {
+                  List<String> res = new ArrayList<>();
+                  try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
+                      byte[] eh = new byte[64];
+                      r.readFully(eh);
+                      if (eh[0] != 0x7f || eh[1] != 'E' || eh[2] != 'L' || eh[3] != 'F' || eh[4] != 2) {
+                          throw new IOException("ELF64 değil: " + f.getName());
+                      }
+                      ByteBuffer h = ByteBuffer.wrap(eh).order(ByteOrder.LITTLE_ENDIAN);
+                      long phoff = h.getLong(32);
+                      int phentsize = h.getShort(54) & 0xffff;
+                      int phnum = h.getShort(56) & 0xffff;
+                      byte[] ph = new byte[phentsize * phnum];
+                      r.seek(phoff);
+                      r.readFully(ph);
+                      ByteBuffer p = ByteBuffer.wrap(ph).order(ByteOrder.LITTLE_ENDIAN);
+                      List<long[]> loads = new ArrayList<>();
+                      long dynOff = -1;
+                      long dynSize = 0;
+                      for (int i = 0; i < phnum; i++) {
+                          int base = i * phentsize;
+                          int type = p.getInt(base);
+                          long off = p.getLong(base + 8);
+                          long vaddr = p.getLong(base + 16);
+                          long filesz = p.getLong(base + 32);
+                          if (type == 1) {
+                              loads.add(new long[]{vaddr, off, filesz});
+                          } else if (type == 2) {
+                              dynOff = off;
+                              dynSize = filesz;
+                          }
+                      }
+                      if (dynOff < 0) {
+                          return res;
+                      }
+                      byte[] dyn = new byte[(int) dynSize];
+                      r.seek(dynOff);
+                      r.readFully(dyn);
+                      ByteBuffer d = ByteBuffer.wrap(dyn).order(ByteOrder.LITTLE_ENDIAN);
+                      long strtab = -1;
+                      List<Long> needed = new ArrayList<>();
+                      for (int i = 0; i + 16 <= dyn.length; i += 16) {
+                          long tag = d.getLong(i);
+                          long val = d.getLong(i + 8);
+                          if (tag == 0) {
+                              break;
+                          }
+                          if (tag == 1) {
+                              needed.add(val);
+                          } else if (tag == 5) {
+                              strtab = val;
+                          }
+                      }
+                      if (strtab < 0) {
+                          return res;
+                      }
+                      long strOff = -1;
+                      for (long[] l : loads) {
+                          if (strtab >= l[0] && strtab < l[0] + l[2]) {
+                              strOff = l[1] + (strtab - l[0]);
+                              break;
+                          }
+                      }
+                      if (strOff < 0) {
+                          return res;
+                      }
+                      for (long nameOff : needed) {
+                          r.seek(strOff + nameOff);
+                          StringBuilder sb = new StringBuilder();
+                          int c;
+                          while ((c = r.read()) > 0 && sb.length() < 256) {
+                              sb.append((char) c);
+                          }
+                          res.add(sb.toString());
+                      }
+                  }
+                  return res;
+              }
+
+              private static void visitLib(String n, Map<String, List<String>> deps, Set<String> seen, List<String> order) {
+                  if (!deps.containsKey(n) || !seen.add(n)) {
+                      return;
+                  }
+                  for (String d : deps.get(n)) {
+                      visitLib(d, deps, seen, order);
+                  }
+                  order.add(n);
+              }
+
+              /**
+               * libHttpClient yüklenirken NetworkObserver.Initialize(Context) ConnectivityManager'ı null buldu.
+               * Bu tanı, aynı bağlamlarda getSystemService'in ne döndürdüğünü günlüğe yazar; böylece
+               * yama yetmezse asıl nedeni (hangi Context, neden null) bir sonraki çalıştırmada görürüz.
+               */
+              private void diagnoseNetwork() {
+                  try {
+                      Object cm = getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+                      say("  tanı: getApplicationContext().getSystemService(connectivity) = "
+                              + (cm == null ? "NULL" : cm.getClass().getName()));
+                  } catch (Throwable t) {
+                      say("  tanı: getSystemService hatası: " + t);
+                  }
+                  try {
+                      Class<?> at = Class.forName("android.app.ActivityThread");
+                      Object app = at.getMethod("currentApplication").invoke(null);
+                      if (app == null) {
+                          say("  tanı: ActivityThread.currentApplication() = NULL");
+                      } else {
+                          Object cm = ((Context) app).getSystemService(Context.CONNECTIVITY_SERVICE);
+                          say("  tanı: currentApplication() = " + app.getClass().getName()
+                                  + ", connectivity = " + (cm == null ? "NULL" : "var"));
+                      }
+                  } catch (Throwable t) {
+                      say("  tanı: currentApplication okunamadı: " + t);
+                  }
+              }
+
+              /** Kütüphaneleri bağımlılık sırasıyla, tam yolla yükler. libminecraftpe.so en sonda. */
+              private boolean loadLibsInOrder(File libDir) {
+                  Map<String, List<String>> deps = new HashMap<>();
+                  for (String n : LIBS) {
+                      File f = new File(libDir, n);
+                      if (!f.isFile()) {
+                          continue;
+                      }
+                      try {
+                          List<String> d = elfNeeded(f);
+                          deps.put(n, d);
+                          say("  " + n + " ← " + d);
+                      } catch (Throwable t) {
+                          deps.put(n, new ArrayList<>());
+                          say("  " + n + " bağımlılıkları okunamadı: " + t);
+                      }
+                  }
+                  List<String> order = new ArrayList<>();
+                  Set<String> seen = new HashSet<>();
+                  for (String n : LIBS) {
+                      if (!n.equals("libminecraftpe.so")) {
+                          visitLib(n, deps, seen, order);
+                      }
+                  }
+                  visitLib("libminecraftpe.so", deps, seen, order);
+                  say("  yükleme sırası: " + order);
+                  for (String n : order) {
+                      long t0 = System.nanoTime();
+                      try {
+                          System.load(new File(libDir, n).getAbsolutePath());
+                          say("  yüklendi: " + n + " (" + ((System.nanoTime() - t0) / 1000000) + " ms)");
+                      } catch (Throwable t) {
+                          say("  YÜKLENEMEDİ: " + n + ": " + t);
+                          if (n.equals("libminecraftpe.so")) {
+                              return false;
+                          }
+                      }
+                  }
+                  return true;
+              }
+
+              private void addDex(ClassLoader cl, String apk) {
+                  String shortName = new File(apk).getName();
+                  if (!injected.add(apk)) {
+                      say("  dex zaten ekli: " + shortName);
+                      return;
+                  }
+                  try {
+                      Method m = dalvik.system.BaseDexClassLoader.class.getDeclaredMethod("addDexPath", String.class);
+                      m.setAccessible(true);
+                      m.invoke(cl, apk);
+                      say("  dex eklendi: " + shortName);
+                      return;
+                  } catch (Throwable t) {
+                      say("  addDexPath olmadı: " + t);
+                  }
+                  try {
+                      Field f = dalvik.system.BaseDexClassLoader.class.getDeclaredField("pathList");
+                      f.setAccessible(true);
+                      Object list = f.get(cl);
+                      for (Method m : list.getClass().getDeclaredMethods()) {
+                          if (!m.getName().equals("addDexPath")) {
+                              continue;
+                          }
+                          m.setAccessible(true);
+                          Class<?>[] p = m.getParameterTypes();
+                          if (p.length == 2 && p[0] == String.class && p[1] == File.class) {
+                              m.invoke(list, apk, null);
+                              say("  dex eklendi (pathList): " + shortName);
+                              return;
+                          }
+                          if (p.length == 3 && p[0] == String.class && p[1] == File.class) {
+                              m.invoke(list, apk, null, false);
+                              say("  dex eklendi (pathList): " + shortName);
+                              return;
+                          }
+                      }
+                      say("  pathList içinde uygun addDexPath yok");
+                  } catch (Throwable t) {
+                      say("  pathList yolu da olmadı: " + t);
+                  }
+                  injected.remove(apk);
+              }
+
+              /**
+               * Oyunun System.loadLibrary çağrılarının bizim klasörümüzde kütüphane bulabilmesi için.
+               * Android yeni klasörü listenin SONUNA ekler; sistemde aynı adlı kütüphane varsa (örn.
+               * libc++_shared.so) o önce bulunur ve uygulamaya kapalı olduğu için yükleme patlar.
+               * Bu yüzden bizim klasörü listenin BAŞINA alırız.
+               */
+              private void addNativePath(ClassLoader cl, String dir) {
+                  List<String> one = java.util.Collections.singletonList(dir);
+                  Object list;
+                  try {
+                      Field pl = dalvik.system.BaseDexClassLoader.class.getDeclaredField("pathList");
+                      pl.setAccessible(true);
+                      list = pl.get(cl);
+                  } catch (Throwable t) {
+                      say("  pathList okunamadı: " + t);
+                      return;
+                  }
+
+                  try {
+                      Method m = list.getClass().getDeclaredMethod("addNativePath", java.util.Collection.class);
+                      m.setAccessible(true);
+                      m.invoke(list, one);
+                      say("  kütüphane yolu eklendi: " + dir);
+                  } catch (Throwable t) {
+                      say("  addNativePath olmadı: " + t);
+                  }
+
+                  try {
+                      Field f = list.getClass().getDeclaredField("nativeLibraryPathElements");
+                      f.setAccessible(true);
+                      Object arr = f.get(list);
+                      int n = java.lang.reflect.Array.getLength(arr);
+                      int idx = -1;
+                      for (int i = 0; i < n; i++) {
+                          String el = String.valueOf(java.lang.reflect.Array.get(arr, i));
+                          say("    yol[" + i + "]: " + el);
+                          if (idx < 0 && el.contains(dir)) {
+                              idx = i;
+                          }
+                      }
+                      if (idx > 0) {
+                          Object copy = java.lang.reflect.Array.newInstance(arr.getClass().getComponentType(), n);
+                          java.lang.reflect.Array.set(copy, 0, java.lang.reflect.Array.get(arr, idx));
+                          int k = 1;
+                          for (int i = 0; i < n; i++) {
+                              if (i != idx) {
+                                  java.lang.reflect.Array.set(copy, k++, java.lang.reflect.Array.get(arr, i));
+                              }
+                          }
+                          f.set(list, copy);
+                          say("  bizim klasör listenin başına alındı (eski sıra: " + idx + ")");
+                      } else if (idx == 0) {
+                          say("  bizim klasör zaten başta");
+                      } else {
+                          say("  bizim klasör listede bulunamadı");
+                      }
+                  } catch (Throwable t) {
+                      say("  sıralama olmadı: " + t);
+                  }
+
+                  try {
+                      dalvik.system.BaseDexClassLoader b = (dalvik.system.BaseDexClassLoader) cl;
+                      for (String lib : new String[]{"c++_shared", "PlayFabMultiplayer", "minecraftpe"}) {
+                          say("  findLibrary(" + lib + ") = " + b.findLibrary(lib));
+                      }
+                  } catch (Throwable t) {
+                      say("  findLibrary denemesi olmadı: " + t);
+                  }
+              }
+
+              /**
+               * Oyunun ekranı (GameActivity -> AppCompatActivity) oyunun KENDİ resource id'lerini (0x7f...)
+               * kullanır ve AppCompat teması ister. Bu id'ler bizim APK'da yok, bizim hiç resource'umuz yok.
+               * Çözüm: oyunun ekranı oluşturulmadan hemen önce (onActivityPreCreated, onCreate'ten önce çalışır)
+               * o ekranın Resources'ına oyunun APK'larını normal yol olarak ekler ve oyunun kendi manifest
+               * temasını uygularız. Bu kanca bir kez kurulur; her oyun ekranı açılışında çalışır.
+               * (Eski sharedLibraryFiles yöntemi kaldırıldı: kütüphane olarak eklenen APK'nın id'leri
+               * 0x7f yerine başka bir paket numarası alır, oyunun kodu da 0x7f ile aradığı için bulamazdı.)
+               */
+              private void addResources(final List<String> apks) {
+                  if (Build.VERSION.SDK_INT < 29) {
+                      say("  Android 10'dan eski: onActivityPreCreated yok, kaynaklar eklenemiyor");
+                      return;
+                  }
+                  int theme = 0;
+                  try {
+                      ActivityInfo ai = getPackageManager().getActivityInfo(new ComponentName(MC, GAME_ACTIVITY), 0);
+                      theme = ai.getThemeResource();
+                      say("  oyunun ekran teması: 0x" + Integer.toHexString(theme));
+                  } catch (Throwable t) {
+                      say("  oyunun ekran teması okunamadı: " + t);
+                  }
+                  final int gameTheme = theme;
+                  if (hooked) {
+                      say("  kanca zaten kurulu");
+                      return;
+                  }
+                  hooked = true;
+                  getApplication().registerActivityLifecycleCallbacks(new android.app.Application.ActivityLifecycleCallbacks() {
+                      @Override
+                      public void onActivityPreCreated(Activity a, Bundle b) {
+                          if (GAME_ACTIVITY.equals(a.getClass().getName())) {
+                              prepareGameActivity(a, apks, gameTheme);
+                          }
+                      }
+
+                      @Override
+                      public void onActivityCreated(Activity a, Bundle b) {
+                      }
+
+                      @Override
+                      public void onActivityStarted(Activity a) {
+                      }
+
+                      @Override
+                      public void onActivityResumed(Activity a) {
+                      }
+
+                      @Override
+                      public void onActivityPaused(Activity a) {
+                      }
+
+                      @Override
+                      public void onActivityStopped(Activity a) {
+                      }
+
+                      @Override
+                      public void onActivitySaveInstanceState(Activity a, Bundle b) {
+                      }
+
+                      @Override
+                      public void onActivityDestroyed(Activity a) {
+                      }
+                  });
+                  say("  kanca kuruldu: oyun ekranı açılırken kaynaklar ve tema eklenecek");
+              }
+
+              /** Ana iş parçacığında, oyunun onCreate'inden hemen önce çalışır. */
+              private void prepareGameActivity(Activity a, List<String> apks, int theme) {
+                  say("  oyun ekranı oluşturuluyor, kaynaklar ve tema hazırlanıyor");
+                  try {
+                      android.content.res.AssetManager am = a.getResources().getAssets();
+                      Method add = android.content.res.AssetManager.class.getDeclaredMethod("addAssetPath", String.class);
+                      add.setAccessible(true);
+                      for (String apk : apks) {
+                          Object cookie = add.invoke(am, apk);
+                          say("  addAssetPath(" + new File(apk).getName() + ") = " + cookie);
+                      }
+                  } catch (Throwable t) {
+                      say("  addAssetPath olmadı: " + t);
+                  }
+                  try {
+                      // ekran oluşturulurken tema zaten kurulmuştu; yeni eklenen kaynaklara göre yeniden bağla
+                      android.content.res.Resources.Theme.class.getMethod("rebase").invoke(a.getTheme());
+                  } catch (Throwable t) {
+                      say("  tema rebase olmadı: " + t);
+                  }
+                  if (theme != 0) {
+                      try {
+                          a.setTheme(theme);
+                          say("  oyunun teması uygulandı: 0x" + Integer.toHexString(theme));
+                      } catch (Throwable t) {
+                          say("  tema uygulanamadı: " + t);
+                      }
+                  }
+                  // Tanı: yazı tipi çökmesinin nedeni. Temadaki android:fontFamily neye çözülüyor?
+                  try {
+                      android.util.TypedValue tv = new android.util.TypedValue();
+                      boolean ok = a.getTheme().resolveAttribute(android.R.attr.fontFamily, tv, true);
+                      say("  tanı: temadaki android:fontFamily: bulundu=" + ok + " tür=" + tv.type + " dize=" + tv.string
+                              + " id=0x" + Integer.toHexString(tv.resourceId) + " cookie=" + tv.assetCookie);
+                      if (ok && tv.resourceId != 0) {
+                          android.util.TypedValue v2 = new android.util.TypedValue();
+                          a.getResources().getValue(tv.resourceId, v2, true);
+                          say("  tanı: getValue(fontFamily id): tür=" + v2.type + " dize=" + v2.string + " cookie=" + v2.assetCookie);
+                      }
+                  } catch (Throwable t) {
+                      say("  tanı: fontFamily okunamadı: " + t);
+                  }
+              }
+
+              private void copyFile(File src, File dst) throws IOException {
+                  File tmp = new File(dst.getPath() + ".tmp");
+                  try (FileInputStream in = new FileInputStream(src);
+                       FileOutputStream o = new FileOutputStream(tmp)) {
+                      byte[] buf = new byte[1 << 20];
+                      int n;
+                      while ((n = in.read(buf)) > 0) {
+                          o.write(buf, 0, n);
+                      }
+                      o.getFD().sync();
+                  }
+                  if (dst.exists()) {
+                      dst.setWritable(true);
+                      dst.delete();
+                  }
+                  if (!tmp.renameTo(dst)) {
+                      throw new IOException("yeniden adlandırılamadı: " + dst);
+                  }
+                  dst.setReadOnly();
+              }
+
+              // ------------------------------------------------------------------ tarama
+
+              private static String cstr(byte[] b, int off) {
+                  if (off < 0 || off >= b.length) {
+                      return "";
+                  }
+                  int e = off;
+                  while (e < b.length && b[e] != 0) {
+                      e++;
+                  }
+                  return new String(b, off, e - off, StandardCharsets.ISO_8859_1);
+              }
+
+              private static long vaToOff(List<long[]> loads, long va) {
+                  for (long[] l : loads) {
+                      if (va >= l[0] && va < l[0] + l[2]) {
+                          return l[1] + (va - l[0]);
+                      }
+                  }
+                  return -1;
+              }
+
+              /** Bir sembol tablosunu okur, anahtar kelimelere göre sayar ve örnekleri yazar. Okunabilir C++ adı sayısını döner. */
+              private int analyzeSymbols(RandomAccessFile r, String label, long symOff, long symSize, long strOff, long strSize)
+                      throws IOException {
+                  say(label + ": " + (symSize / 24) + " sembol, ad tablosu " + (strSize / 1024) + " KB");
+                  if (symSize <= 0 || symSize > 120L * 1048576 || strSize <= 0 || strSize > 160L * 1048576) {
+                      say("  boş ya da çok büyük, atlandı");
+                      return 0;
+                  }
+                  byte[] sym = new byte[(int) symSize];
+                  r.seek(symOff);
+                  r.readFully(sym);
+                  byte[] str = new byte[(int) strSize];
+                  r.seek(strOff);
+                  r.readFully(str);
+                  ByteBuffer s = ByteBuffer.wrap(sym).order(ByteOrder.LITTLE_ENDIAN);
+
+                  String[] keys = {"Block", "setBlock", "BlockSource", "BlockLegacy", "Level", "Item", "Actor", "Player", "Registry"};
+                  int[] counts = new int[keys.length];
+                  List<List<String>> samples = new ArrayList<>();
+                  for (int i = 0; i < keys.length; i++) {
+                      samples.add(new ArrayList<>());
+                  }
+                  List<String> jniSamples = new ArrayList<>();
+                  int total = sym.length / 24;
+                  int defined = 0;
+                  int undefined = 0;
+                  int mangled = 0;
+                  int jni = 0;
+                  for (int i = 1; i < total; i++) {
+                      int base = i * 24;
+                      int shndx = s.getShort(base + 6) & 0xffff;
+                      if (shndx == 0) {
+                          undefined++;
+                          continue;
+                      }
+                      defined++;
+                      String n = cstr(str, s.getInt(base));
+                      if (n.startsWith("_Z")) {
+                          mangled++;
+                      }
+                      if (n.startsWith("Java_")) {
+                          jni++;
+                          if (jniSamples.size() < 3) {
+                              jniSamples.add(n);
+                          }
+                      }
+                      for (int k = 0; k < keys.length; k++) {
+                          if (n.contains(keys[k])) {
+                              counts[k]++;
+                              if (samples.get(k).size() < 4) {
+                                  samples.get(k).add(cut(n, 160));
+                              }
+                          }
+                      }
+                  }
+                  StringBuilder sb = new StringBuilder();
+                  sb.append("  oyunun kendi içinde tanımlı: ").append(defined)
+                          .append(", dışarıdan alınan: ").append(undefined)
+                          .append(", okunabilir C++ adı: ").append(mangled)
+                          .append(", Java köprüsü (Java_): ").append(jni);
+                  for (String j : jniSamples) {
+                      sb.append("\n    ").append(cut(j, 160));
+                  }
+                  for (int k = 0; k < keys.length; k++) {
+                      sb.append("\n  \"").append(keys[k]).append("\" geçen: ").append(counts[k]);
+                      for (String x : samples.get(k)) {
+                          sb.append("\n    ").append(x);
+                      }
+                  }
+                  say(sb.toString());
+                  return counts[3] + counts[6];
+              }
+
+              /** libminecraftpe.so içindeki fonksiyon adlarına bakar: oyunun fonksiyonlarını isimle bulabilir miyiz? */
+              private void scanSymbols() throws Exception {
+                  say("Sembol taraması (aşama 4b)");
+                  File f = new File(getFilesDir(), "mc/lib/libminecraftpe.so");
+                  if (!f.isFile()) {
+                      f = new File(getPackageManager().getApplicationInfo(MC, 0).nativeLibraryDir, "libminecraftpe.so");
+                  }
+                  if (!f.isFile()) {
+                      say("libminecraftpe.so bulunamadı. Önce bir kez Başlat'a bas.");
+                      return;
+                  }
+                  say("Dosya: " + f + " (" + (f.length() / 1048576) + " MB)");
+                  int best = 0;
+                  boolean any = false;
+                  String secNames = "";
+                  try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
+                      byte[] eh = new byte[64];
+                      r.readFully(eh);
+                      if (eh[0] != 0x7f || eh[1] != 'E' || eh[2] != 'L' || eh[3] != 'F' || eh[4] != 2) {
+                          say("ELF64 değil, tarama yapılamadı.");
+                          return;
+                      }
+                      ByteBuffer h = ByteBuffer.wrap(eh).order(ByteOrder.LITTLE_ENDIAN);
+                      long shoff = h.getLong(40);
+                      int shentsize = h.getShort(58) & 0xffff;
+                      int shnum = h.getShort(60) & 0xffff;
+                      int shstrndx = h.getShort(62) & 0xffff;
+
+                      if (shoff > 0 && shnum > 0 && shentsize >= 64 && shoff + (long) shnum * shentsize <= f.length()) {
+                          byte[] sh = new byte[shnum * shentsize];
+                          r.seek(shoff);
+                          r.readFully(sh);
+                          ByteBuffer s = ByteBuffer.wrap(sh).order(ByteOrder.LITTLE_ENDIAN);
+                          long[][] sec = new long[shnum][];
+                          for (int i = 0; i < shnum; i++) {
+                              int base = i * shentsize;
+                              sec[i] = new long[]{s.getInt(base) & 0xffffffffL, s.getInt(base + 4) & 0xffffffffL,
+                                      s.getLong(base + 24), s.getLong(base + 32), s.getInt(base + 40) & 0xffffffffL};
+                          }
+                          byte[] names = null;
+                          if (shstrndx < shnum && sec[shstrndx][3] > 0 && sec[shstrndx][3] < 4000000) {
+                              names = new byte[(int) sec[shstrndx][3]];
+                              r.seek(sec[shstrndx][2]);
+                              r.readFully(names);
+                          }
+                          StringBuilder sb = new StringBuilder();
+                          for (int i = 0; i < shnum; i++) {
+                              sb.append(' ').append(names == null ? "?" : cstr(names, (int) sec[i][0]));
+                          }
+                          secNames = sb.toString();
+                          say("Bölümler:" + secNames);
+                          for (int i = 0; i < shnum; i++) {
+                              long type = sec[i][1];
+                              if (type != 2 && type != 11) {
+                                  continue;
+                              }
+                              int link = (int) sec[i][4];
+                              if (link <= 0 || link >= shnum) {
+                                  continue;
+                              }
+                              best = Math.max(best, analyzeSymbols(r, type == 2 ? ".symtab (tam tablo)" : ".dynsym (dışa açık tablo)",
+                                      sec[i][2], sec[i][3], sec[link][2], sec[link][3]));
+                              any = true;
+                          }
+                      }
+
+                      if (!any) {
+                          say("Bölüm tablosu yok ya da içinde sembol tablosu yok, dinamik tablodan okunuyor");
+                          long phoff = h.getLong(32);
+                          int phentsize = h.getShort(54) & 0xffff;
+                          int phnum = h.getShort(56) & 0xffff;
+                          byte[] ph = new byte[phentsize * phnum];
+                          r.seek(phoff);
+                          r.readFully(ph);
+                          ByteBuffer p = ByteBuffer.wrap(ph).order(ByteOrder.LITTLE_ENDIAN);
+                          List<long[]> loads = new ArrayList<>();
+                          long dynOff = -1;
+                          long dynSize = 0;
+                          for (int i = 0; i < phnum; i++) {
+                              int base = i * phentsize;
+                              int type = p.getInt(base);
+                              if (type == 1) {
+                                  loads.add(new long[]{p.getLong(base + 16), p.getLong(base + 8), p.getLong(base + 32)});
+                              } else if (type == 2) {
+                                  dynOff = p.getLong(base + 8);
+                                  dynSize = p.getLong(base + 32);
+                              }
+                          }
+                          if (dynOff < 0 || dynSize <= 0 || dynSize > 1048576) {
+                              say("dinamik bölüm okunamadı");
+                          } else {
+                              byte[] dyn = new byte[(int) dynSize];
+                              r.seek(dynOff);
+                              r.readFully(dyn);
+                              ByteBuffer d = ByteBuffer.wrap(dyn).order(ByteOrder.LITTLE_ENDIAN);
+                              long symtab = -1;
+                              long strtab = -1;
+                              long strsz = 0;
+                              for (int i = 0; i + 16 <= dyn.length; i += 16) {
+                                  long tag = d.getLong(i);
+                                  long val = d.getLong(i + 8);
+                                  if (tag == 0) {
+                                      break;
+                                  }
+                                  if (tag == 6) {
+                                      symtab = val;
+                                  } else if (tag == 5) {
+                                      strtab = val;
+                                  } else if (tag == 10) {
+                                      strsz = val;
+                                  }
+                              }
+                              long so = symtab < 0 ? -1 : vaToOff(loads, symtab);
+                              long sto = strtab < 0 ? -1 : vaToOff(loads, strtab);
+                              if (so < 0 || sto < 0 || strtab <= symtab) {
+                                  say("dinamik sembol tablosu bulunamadı");
+                              } else {
+                                  best = analyzeSymbols(r, ".dynsym (tahmini)", so, strtab - symtab, sto, strsz);
+                              }
+                          }
+                      }
+                  }
+                  say("");
+                  if (best >= 5) {
+                      say("SONUÇ: Oyunun kendi sınıf adları (BlockLegacy, Actor) dışa açık: " + best + " ad. Adla bulma yolu mümkün.");
+                  } else if (best > 0) {
+                      say("SONUÇ: Birkaç ad var (" + best + ") ama çoğu gizli. Adresleri başka yöntemle bulmak gerekecek.");
+                  } else {
+                      say("SONUÇ: Oyunun kendi sınıfları (Block, Actor, Level) dışa açık değil. Görünen adlar yalnızca yardımcı kütüphanelerin (V8, webrtc, leveldb). Adla bulma yolu kapalı.");
+                  }
+                  if (secNames.contains(".gnu_debugdata") || secNames.contains(".symtab")) {
+                      say("Not: Ek sembol bölümü var (" + (secNames.contains(".symtab") ? ".symtab" : ".gnu_debugdata") + ").");
+                  }
+              }
+
+              private static boolean isRtti(String s, String k) {
+                  int n = s.length() - k.length();
+                  if (n < 1 || n > 3 || !s.endsWith(k)) {
+                      return false;
+                  }
+                  for (int i = 0; i < n; i++) {
+                      if (!Character.isDigit(s.charAt(i))) {
+                          return false;
+                      }
+                  }
+                  return Integer.parseInt(s.substring(0, n)) == k.length();
+              }
+
+              /** Dosyadaki okunabilir yazı parçalarını (strings gibi) gezer, sınıf adı ve oyun yazılarını sayar. */
+              private static final class StrScan {
+                  final String[] keys;
+                  final String[] plain;
+                  final int[] rt;
+                  final int[] pl;
+                  final List<List<String>> rs = new ArrayList<>();
+                  final List<List<String>> ps = new ArrayList<>();
+                  final StringBuilder cur = new StringBuilder();
+                  int curLen;
+                  long runs;
+
+                  StrScan(String[] keys, String[] plain) {
+                      this.keys = keys;
+                      this.plain = plain;
+                      rt = new int[keys.length];
+                      pl = new int[plain.length];
+                      for (int i = 0; i < keys.length; i++) {
+                          rs.add(new ArrayList<>());
+                      }
+                      for (int i = 0; i < plain.length; i++) {
+                          ps.add(new ArrayList<>());
+                      }
+                  }
+
+                  void feed(byte[] buf, int n) {
+                      for (int i = 0; i < n; i++) {
+                          int x = buf[i];
+                          if (x >= 32 && x < 127) {
+                              if (curLen < 200) {
+                                  cur.append((char) x);
+                              }
+                              curLen++;
+                          } else {
+                              if (curLen >= 6 && curLen <= 200) {
+                                  check(cur.toString());
+                              }
+                              cur.setLength(0);
+                              curLen = 0;
+                          }
+                      }
+                  }
+
+                  void check(String s) {
+                      runs++;
+                      for (int k = 0; k < keys.length; k++) {
+                          if (s.endsWith(keys[k]) && isRtti(s, keys[k])) {
+                              rt[k]++;
+                              if (rs.get(k).size() < 2) {
+                                  rs.get(k).add(s);
+                              }
+                          }
+                      }
+                      for (int p = 0; p < plain.length; p++) {
+                          if (s.contains(plain[p])) {
+                              pl[p]++;
+                              if (ps.get(p).size() < 2) {
+                                  ps.get(p).add(s.length() > 120 ? s.substring(0, 120) : s);
+                              }
+                          }
+                      }
+                  }
+              }
+
+              /** libminecraftpe.so içinde sınıf adları (RTTI) ve oyun yazıları kalmış mı diye bakar. */
+              private void scanStrings() throws Exception {
+                  say("Dizge taraması (aşama 4b)");
+                  File f = new File(getFilesDir(), "mc/lib/libminecraftpe.so");
+                  if (!f.isFile()) {
+                      f = new File(getPackageManager().getApplicationInfo(MC, 0).nativeLibraryDir, "libminecraftpe.so");
+                  }
+                  if (!f.isFile()) {
+                      say("libminecraftpe.so bulunamadı. Önce bir kez Başlat'a bas.");
+                      return;
+                  }
+                  say("Dosya: " + f + " (" + (f.length() / 1048576) + " MB). Birkaç on saniye sürebilir.");
+                  String[] keys = {"BlockLegacy", "BlockSource", "Block", "Level", "Actor", "Player", "ServerPlayer",
+                          "LocalPlayer", "Item", "ItemStack", "BlockPos", "Dimension", "ClientInstance", "MinecraftGame"};
+                  String[] plain = {"minecraft:stone", "minecraft:dirt", "setblock", "BlockSource.cpp", "Level.cpp", "Actor.cpp"};
+                  StrScan sc = new StrScan(keys, plain);
+                  long done = 0;
+                  long mark = 64L * 1048576;
+                  try (FileInputStream in = new FileInputStream(f)) {
+                      byte[] buf = new byte[1 << 22];
+                      int n;
+                      while ((n = in.read(buf)) > 0) {
+                          sc.feed(buf, n);
+                          done += n;
+                          if (done >= mark) {
+                              say("  ... " + (done / 1048576) + " MB okundu");
+                              mark += 64L * 1048576;
+                          }
+                      }
+                  }
+                  sc.feed(new byte[]{0}, 1);
+                  StringBuilder sb = new StringBuilder();
+                  sb.append("Okunan yazı parçası: ").append(sc.runs).append("\nSınıf adları (11BlockLegacy gibi):");
+                  boolean core = false;
+                  for (int k = 0; k < keys.length; k++) {
+                      sb.append("\n  ").append(keys[k]).append(": ").append(sc.rt[k] > 0 ? "VAR (" + sc.rt[k] + ")" : "yok");
+                      for (String x : sc.rs.get(k)) {
+                          sb.append("\n    ").append(x);
+                      }
+                      if (sc.rt[k] > 0 && (k == 0 || k == 3 || k == 4)) {
+                          core = true;
+                      }
+                  }
+                  sb.append("\nDüz yazılar:");
+                  for (int p = 0; p < plain.length; p++) {
+                      sb.append("\n  \"").append(plain[p]).append("\": ").append(sc.pl[p]);
+                      for (String x : sc.ps.get(p)) {
+                          sb.append("\n    ").append(x);
+                      }
+                  }
+                  say(sb.toString());
+                  say("");
+                  if (core) {
+                      say("SONUÇ: Oyunun sınıf adları dosyada duruyor. Sanal tablolardan (vtable) ilerlenebilir.");
+                  } else {
+                      say("SONUÇ: Oyunun sınıf adları da yok. Fonksiyonları bulmak çok daha zor olacak.");
+                  }
+              }
+
+              private void scan() {
+                  out.setLength(0);
+                  add("MCLab tarama");
+                  add("Cihaz: " + Build.MANUFACTURER + " " + Build.MODEL);
+                  add("Android: " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")");
+                  add("ABI: " + String.join(", ", Build.SUPPORTED_ABIS));
+
+                  PackageManager pm = getPackageManager();
+                  PackageInfo pi;
+                  try {
+                      pi = pm.getPackageInfo(MC, 0);
+                  } catch (PackageManager.NameNotFoundException e) {
+                      add("");
+                      add("Minecraft bulunamadı (" + MC + ").");
+                      flush();
+                      return;
+                  } catch (Exception e) {
+                      add("");
+                      add("Paket sorgusu başarısız: " + e);
+                      flush();
+                      return;
+                  }
+
+                  ApplicationInfo ai = pi.applicationInfo;
+                  add("");
+                  add("Minecraft " + pi.versionName + " (kod " + pi.getLongVersionCode() + ")");
+                  add("Kurulum kaynağı: " + installer(pm));
+                  add("sourceDir: " + ai.sourceDir);
+                  add("nativeLibraryDir: " + ai.nativeLibraryDir);
+
+                  List<String> apks = new ArrayList<>();
+                  apks.add(ai.sourceDir);
+                  if (ai.splitSourceDirs != null) {
+                      for (String s : ai.splitSourceDirs) {
+                          apks.add(s);
+                      }
+                  }
+                  add("APK sayısı: " + apks.size());
+                  for (String path : apks) {
+                      scanApk(path);
+                  }
+
+                  try {
+                      ActivityInfo info = pm.getActivityInfo(new ComponentName(MC, GAME_ACTIVITY), PackageManager.GET_META_DATA);
+                      add("");
+                      add("Oyunun MainActivity ayarları:");
+                      add("  launchMode=" + info.launchMode + " yön=" + info.screenOrientation
+                              + " configChanges=0x" + Integer.toHexString(info.configChanges)
+                              + " tema=0x" + Integer.toHexString(info.theme));
+                      if (info.metaData != null) {
+                          for (String k : info.metaData.keySet()) {
+                              add("  meta: " + k + " = " + info.metaData.get(k));
+                          }
+                      }
+                  } catch (Throwable t) {
+                      add("MainActivity bilgisi okunamadı: " + t);
+                  }
+
+                  try {
+                      PackageInfo withPerms = pm.getPackageInfo(MC, PackageManager.GET_PERMISSIONS);
+                      if (withPerms.requestedPermissions != null) {
+                          add("");
+                          add("Oyunun istediği izinler:");
+                          for (String p : withPerms.requestedPermissions) {
+                              add("  " + p.replace("android.permission.", ""));
+                          }
+                      }
+                  } catch (Throwable t) {
+                      add("İzinler okunamadı: " + t);
+                  }
+
+                  add("");
+                  add("Tarama bitti.");
+                  flush();
+              }
+
+              private void scanApk(String path) {
+                  File f = new File(path);
+                  add("  APK: " + f.getName() + " (" + (f.length() / 1048576) + " MB)");
+                  try (ZipFile z = new ZipFile(f)) {
+                      int dex = 0;
+                      Enumeration<? extends ZipEntry> en = z.entries();
+                      while (en.hasMoreElements()) {
+                          ZipEntry e = en.nextElement();
+                          if (e.getName().endsWith(".dex")) {
+                              dex++;
+                          }
+                      }
+                      add("    dex dosyası: " + dex);
+                  } catch (Exception ex) {
+                      add("    okunamadı: " + ex);
+                  }
+              }
+
+              private String installer(PackageManager pm) {
+                  try {
+                      if (Build.VERSION.SDK_INT >= 30) {
+                          return String.valueOf(pm.getInstallSourceInfo(MC).getInstallingPackageName());
+                      }
+                      return String.valueOf(pm.getInstallerPackageName(MC));
+                  } catch (Exception e) {
+                      return "okunamadı (" + e + ")";
+                  }
+              }
+
+              // --------------------------------------------------------------- yardımcılar
+
+              private String readLog() {
+                  if (logFile == null || !logFile.isFile()) {
+                      return null;
+                  }
+                  try (FileInputStream in = new FileInputStream(logFile)) {
+                      byte[] b = new byte[(int) Math.min(logFile.length(), 65536)];
+                      int n = in.read(b);
+                      return n > 0 ? new String(b, 0, n, StandardCharsets.UTF_8) : null;
+                  } catch (Throwable t) {
+                      return "günlük okunamadı: " + t;
+                  }
+              }
+
+              private synchronized void appendLog(String s) {
+                  try (FileOutputStream fo = new FileOutputStream(logFile, true)) {
+                      fo.write((s + "\n").getBytes(StandardCharsets.UTF_8));
+                      fo.getFD().sync();
+                  } catch (Throwable ignored) {
+                      // günlük yazılamazsa ekran yine çalışır
+                  }
+              }
+
+              /** Ekrana VE dosyaya yazar. Dosya her satırda diske zorlanır, çökmeden sonra kalır. */
+              private synchronized void say(String s) {
+                  add(s);
+                  appendLog(s);
+                  runOnUiThread(this::flush);
+              }
+
+              private void add(String s) {
+                  out.append(s).append('\n');
+              }
+
+              private void flush() {
+                  view.setText(out.toString());
+                  scroll.post(() -> scroll.fullScroll(ScrollView.FOCUS_DOWN));
+              }
+          }
+          EOF
+
+      - name: Accept SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+      - name: Build APK
+        working-directory: mclab
+        run: gradle --no-daemon assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mclab-apk
+          path: mclab/app/build/outputs/apk/debug/app-debug.apk
